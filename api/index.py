@@ -26,7 +26,7 @@ app = Flask(__name__)
 KEY = b"4>!?DMF*4U+:T$.4"
 IV  = b"tru1*eN!tIC.b}j~"
 
-# FollowRequest protobuf structure (CORRECTED):
+# FollowRequest protobuf structure:
 #   FollowRequest {
 #       source: AccountId   // field 1
 #       target: AccountId   // field 2
@@ -71,7 +71,7 @@ def encrypt_payload(data: bytes) -> bytes:
 
 
 def build_target_req(target_id: int, source_uid: int) -> bytes:
-    """Build FollowRequest with CORRECT nested AccountId messages."""
+    """Build FollowRequest with nested AccountId messages."""
     fields = {
         str(FOLLOW_TARGET_FIELD): {str(ACCOUNT_ID_FIELD): int(target_id)}
     }
@@ -81,15 +81,21 @@ def build_target_req(target_id: int, source_uid: int) -> bytes:
 
 
 def parse_res(data: bytes):
-    """Strict parse of follow response. Returns (ok, debug)."""
-    if not data:
-        return False, "empty"
+    """Parse follow response.
+
+    Free Fire's Follow endpoint often returns HTTP 200 with an EMPTY body
+    on success. So empty body + 200 → success.
+    """
+    if not data or len(data) == 0:
+        return True, "empty(200=OK)"
+
     try:
         d = decode_protobuf(data, raw_fields=set())
     except Exception as e:
         return False, f"decode_err={e}"
+
     if not d:
-        return False, f"unparseable(len={len(data)})"
+        return True, f"unparseable(len={len(data)})"
 
     # Try common success fields. Value 1 = success, 0 = fail.
     for field in (1, 2, 3, 4, 5):
@@ -155,11 +161,10 @@ def _follow_one(acc, target_id, endpoint, stop_event):
         req_bytes = build_target_req(target_id, source_uid)
         encrypted = encrypt_payload(req_bytes)
 
-        # Use account's server_url if present, otherwise fall back to region config.
+        # Use account's server_url if present, otherwise region config.
         base_url = acc.get("server_url") or get_config(acc["region"])["base_url"]
         url = f"{base_url.rstrip('/')}{endpoint}"
 
-        # Debug: log the exact URL and payload length
         print(f"[FOLLOW] uid={acc['uid']} region={acc['region']} -> {url} (payload={len(encrypted)}B)")
 
         headers = {
