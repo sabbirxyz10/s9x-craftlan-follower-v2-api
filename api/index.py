@@ -26,8 +26,14 @@ app = Flask(__name__)
 KEY = b"4>!?DMF*4U+:T$.4"
 IV  = b"tru1*eN!tIC.b}j~"
 
-FOLLOW_REQ_TARGET_FIELD = 1
-FOLLOW_RES_SUCCESS_FIELD = 1
+# Follow request protobuf fields:
+#   field 1 = source (your own account_id — who is following)
+#   field 2 = target (target UID — who gets followed)
+FOLLOW_SOURCE_FIELD = 1
+FOLLOW_TARGET_FIELD = 2
+
+# Follow response success field (try several candidates)
+FOLLOW_RES_SUCCESS_FIELDS = (1, 2, 3, 4, 5)
 
 UNFOLLOW_ENDPOINT = "/Unfollow"
 
@@ -61,12 +67,22 @@ def encrypt_payload(data: bytes) -> bytes:
     return cipher.encrypt(pad(data, AES.block_size))
 
 
-def build_target_req(target_id: int) -> bytes:
-    return create_proto({str(FOLLOW_REQ_TARGET_FIELD): int(target_id)})
+def build_target_req(target_id: int, source_uid: int) -> bytes:
+    """Follow request:
+        field 1 = source account_id (who follows)
+        field 2 = target UID (who gets followed)
+    """
+    fields = {str(FOLLOW_TARGET_FIELD): int(target_id)}
+    if source_uid:
+        fields[str(FOLLOW_SOURCE_FIELD)] = int(source_uid)
+    return create_proto(fields)
 
 
 def parse_res(data: bytes):
-    """STRICT parse. Returns (ok: bool, debug: str). Default False."""
+    """STRICT parse of follow response.
+       Returns (ok: bool, debug: str).
+       Tries several candidate success fields.
+    """
     if not data:
         return False, "empty"
     try:
@@ -76,24 +92,22 @@ def parse_res(data: bytes):
     if not d:
         return False, f"unparseable(len={len(data)})"
 
-    val = d.get(FOLLOW_RES_SUCCESS_FIELD)
-    if val is None:
-        keys = list(d.keys())
-        for k in keys:
-            v = d[k]
+    # Try candidate success fields. Convention: value 1 == success, 0 == fail.
+    for field in FOLLOW_RES_SUCCESS_FIELDS:
+        if field in d:
+            v = d[field]
             if isinstance(v, list):
                 v = v[0]
+            if v == 1:
+                return True, f"field{field}=1"
             if v == 0:
-                return True, f"field{k}=0"
-        return False, f"no_field1(fields={keys})"
+                # Some servers use 0 = success (result-code style).
+                # We treat 0 as failure here; adjust if your server differs.
+                return False, f"field{field}=0"
 
-    if isinstance(val, list):
-        val = val[0]
-    if val == 1:
-        return True, "field1=1"
-    if val == 0:
-        return False, "field1=0"
-    return bool(val), f"field1={val}"
+    # No candidate field found — return raw field list for debugging
+    keys = list(d.keys())
+    return False, f"no_success_field(fields={keys}, values={d})"
 
 
 def load_accounts():
@@ -134,11 +148,21 @@ def _follow_one(acc, target_id, endpoint, stop_event):
     if stop_event.is_set():
         return None
     try:
-        req_bytes = build_target_req(target_id)
+        # CRITICAL FIX: include source_uid (account_id) in the request
+        source_uid = 0
+        if acc.get("account_id"):
+            try:
+                source_uid = int(acc["account_id"])
+            except Exception:
+                source_uid = 0
+
+        req_bytes = build_target_req(target_id, source_uid)
         encrypted = encrypt_payload(req_bytes)
+
         region = acc.get("region", "bd").lower()
         base_url = get_config(region)["base_url"]
         url = f"{base_url.rstrip('/')}{endpoint}"
+
         headers = {
             "User-Agent": "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
             "Accept": "*/*",
@@ -170,6 +194,9 @@ async def run_follows_for_accounts(target_id, accounts, desired, max_workers, ac
     details = []
 
     accounts = accounts[:MAX_TOTAL_ACCOUNTS]
+    if not accounts:
+        return 0, 0, details
+
     max_workers = min(max_workers, MAX_FOLLOW_WORKERS, len(accounts))
 
     print(f"[START] target={target_id} desired={desired} accounts={len(accounts)} workers={max_workers}")
