@@ -48,10 +48,10 @@ DEFAULT_CONFIG = {"base_url": "https://clientbp.ppmainecoonghj.com"}
 ACCOUNTS_FILE = os.path.join(BASE_DIR, "accounts.json")
 
 # ---------- Vercel-friendly tuning (10 accounts-এর জন্য perfect) ----------
-MAX_CONCURRENT_LOGINS = 10      # 10 accounts একসাথে login
-LOGIN_STAGGER_SEC     = 0.0     # stagger বন্ধ, সময় বাঁচাও
-MAX_RETRIES           = 2       # 429-এ ২ বার retry
-BACKOFF_BASE          = 0.5     # দ্রুত backoff
+MAX_CONCURRENT_LOGINS = 10
+LOGIN_STAGGER_SEC     = 0.0
+MAX_RETRIES           = 2
+BACKOFF_BASE          = 0.5
 HTTP_TIMEOUT          = 15
 
 
@@ -392,15 +392,16 @@ HTML_PAGE = r"""
 #  ROUTES
 # ============================================================
 @app.route('/')
-def index():
+@app.route('/api')
+@app.route('/api/index.py')
+def main():
+    action = request.args.get('action')
+    if action in ('follow', 'unfollow'):
+        return handle_action(action)
     return Response(HTML_PAGE, mimetype='text/html')
 
 
-@app.route('/api/<action>', methods=['GET'])
-def action_endpoint(action):
-    if action not in ("follow", "unfollow"):
-        return jsonify({"error": "action must be follow or unfollow"}), 400
-
+def handle_action(action):
     targets_str = request.args.get('targets')
     threads_str = request.args.get('threads', '10')
     region_filter = request.args.get('region')
