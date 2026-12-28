@@ -47,12 +47,14 @@ DEFAULT_CONFIG = {"base_url": "https://clientbp.ppmainecoonghj.com"}
 
 ACCOUNTS_FILE = os.path.join(BASE_DIR, "accounts.json")
 
-# ---------- Vercel-friendly tuning ----------
-MAX_CONCURRENT_LOGINS = 20
-LOGIN_STAGGER_SEC     = 0.0
-MAX_RETRIES           = 2
-BACKOFF_BASE          = 0.5
-HTTP_TIMEOUT          = 12
+# ---------- Vercel-safe tuning (60s limit) ----------
+ACCOUNT_CHUNK_SIZE   = 10   # একসাথে ১০টা login+follow
+LOGIN_TIMEOUT        = 15   # প্রতি account login-এ max ১৫s
+FOLLOW_TIMEOUT       = 10   # প্রতি follow request-এ max ১০s
+MAX_TOTAL_ACCOUNTS   = 30   # এক request-এ সর্বোচ্চ ৩০ account try
+MAX_FOLLOW_WORKERS   = 10   # parallel follow thread
+MAX_RETRIES          = 2    # login retry
+BACKOFF_BASE         = 0.5
 
 
 # ============================================================
@@ -96,7 +98,7 @@ def build_target_req(target_id: int) -> bytes:
 
 
 def parse_res(data: bytes):
-    """STRICT parse. Returns (ok: bool, debug: str). Default False on unparseable."""
+    """STRICT parse. Returns (ok: bool, debug: str). Default False."""
     if not data:
         return False, "empty"
     try:
@@ -104,7 +106,7 @@ def parse_res(data: bytes):
     except Exception as e:
         return False, f"decode_err={e}"
     if not d:
-        return False, f"unparseable(len={len(data)}, hex={data[:40].hex()})"
+        return False, f"unparseable(len={len(data)})"
 
     val = d.get(FOLLOW_RES_SUCCESS_FIELD)
     if val is None:
@@ -114,15 +116,15 @@ def parse_res(data: bytes):
             if isinstance(v, list):
                 v = v[0]
             if v == 0:
-                return True, f"field{k}=0(fields={keys})"
-        return False, f"no_field1(fields={keys}, values={d})"
+                return True, f"field{k}=0"
+        return False, f"no_field1(fields={keys})"
 
     if isinstance(val, list):
         val = val[0]
     if val == 1:
-        return True, f"field1=1"
+        return True, "field1=1"
     if val == 0:
-        return False, f"field1=0"
+        return False, "field1=0"
     return bool(val), f"field1={val}"
 
 
@@ -149,78 +151,51 @@ def load_accounts():
             "password": str(item["password"]).strip(),
             "region": str(item.get("region", "bd")).strip().lower() or "bd",
         })
-    print(f"[INFO] {len(accounts)} accounts loaded (default region=bd)")
+    print(f"[INFO] {len(accounts)} accounts loaded")
     return accounts
 
 
 # ============================================================
-#  LOGIN + FOLLOW
+#  LOGIN (single account, with retry + timeout)
 # ============================================================
-async def login_account_with_retry(uid, password, tag, semaphore):
-    async with semaphore:
-        for attempt in range(1, MAX_RETRIES + 1):
-            try:
-                sess = LoginSession(uid=uid, password=password, tag=tag)
-                ok = await sess.login()
-                if ok:
-                    return sess
-                if attempt < MAX_RETRIES:
-                    delay = BACKOFF_BASE * (2 ** (attempt - 1))
-                    await asyncio.sleep(delay)
-                    continue
-                return None
-            except Exception as e:
-                err = str(e).lower()
-                if ("429" in err or "rate" in err or "too many" in err) and attempt < MAX_RETRIES:
-                    delay = BACKOFF_BASE * (2 ** (attempt - 1))
-                    await asyncio.sleep(delay)
-                    continue
-                print(f"[ERR] {tag}: {e}")
-                return None
+async def _do_login(uid, password, tag):
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            sess = LoginSession(uid=uid, password=password, tag=tag)
+            ok = await sess.login()
+            if ok:
+                return sess
+            if attempt < MAX_RETRIES:
+                await asyncio.sleep(BACKOFF_BASE * (2 ** (attempt - 1)))
+        except Exception as e:
+            print(f"[ERR] {tag} attempt {attempt}: {e}")
+            if attempt < MAX_RETRIES:
+                await asyncio.sleep(BACKOFF_BASE * (2 ** (attempt - 1)))
+    return None
+
+
+async def login_with_timeout(acc):
+    tag = f"{acc['uid']}@{acc['region']}"
+    try:
+        return await asyncio.wait_for(
+            _do_login(acc["uid"], acc["password"], tag),
+            timeout=LOGIN_TIMEOUT,
+        )
+    except asyncio.TimeoutError:
+        print(f"[TIMEOUT] {tag} login exceeded {LOGIN_TIMEOUT}s")
+        return None
+    except Exception as e:
+        print(f"[ERR] {tag}: {e}")
         return None
 
 
-async def run_follows_for_accounts(target_id, accounts, desired, max_workers, action="follow"):
-    endpoint = "/Follow" if action == "follow" else UNFOLLOW_ENDPOINT
-
-    semaphore = asyncio.Semaphore(MAX_CONCURRENT_LOGINS)
-    login_tasks = []
-    for i, acc in enumerate(accounts):
-        tag = f"{acc['uid']}@{acc['region']}"
-        login_tasks.append(login_account_with_retry(acc["uid"], acc["password"], tag, semaphore))
-        if LOGIN_STAGGER_SEC > 0 and i < len(accounts) - 1:
-            await asyncio.sleep(LOGIN_STAGGER_SEC)
-
-    sessions = await asyncio.gather(*login_tasks, return_exceptions=True)
-
-    valid = []
-    details = []
-    for acc, sess in zip(accounts, sessions):
-        if isinstance(sess, Exception) or sess is None:
-            details.append({
-                "uid": acc["uid"],
-                "status": "login_failed",
-                "message": "login failed",
-            })
-        else:
-            valid.append({
-                "uid": acc["uid"],
-                "jwt": sess.jwt_token,
-                "base_url": sess.server_url or get_config(acc["region"])["base_url"],
-                "session": sess,
-            })
-
-    if not valid:
-        return 0, len(accounts), details
-
-    success = 0
-    failed = 0
-    lock = threading.Lock()
-    stop_event = threading.Event()
-
-    def worker(item):
-        if stop_event.is_set():
-            return None
+# ============================================================
+#  FOLLOW (single account)
+# ============================================================
+def _follow_one(item, target_id, endpoint, stop_event):
+    if stop_event.is_set():
+        return None
+    try:
         req_bytes = build_target_req(target_id)
         encrypted = encrypt_payload(req_bytes)
         url = f"{item['base_url'].rstrip('/')}{endpoint}"
@@ -234,20 +209,34 @@ async def run_follows_for_accounts(target_id, accounts, desired, max_workers, ac
             "Content-Type": "application/x-www-form-urlencoded",
             "X-Unity-Version": "2018.4.12f1",
         }
-        try:
-            resp = requests.post(url, headers=headers, data=encrypted, timeout=HTTP_TIMEOUT)
-        except Exception as e:
-            return item["uid"], False, f"Network: {e}"
-        if resp.status_code != 200:
-            return item["uid"], False, f"HTTP {resp.status_code} body={resp.text[:80]}"
-        ok, dbg = parse_res(resp.content)
-        return item["uid"], ok, f"Success({dbg})" if ok else f"Rejected({dbg})"
+        resp = requests.post(url, headers=headers, data=encrypted, timeout=FOLLOW_TIMEOUT)
+    except requests.Timeout:
+        return item["uid"], False, f"Timeout"
+    except Exception as e:
+        return item["uid"], False, f"Network: {e}"
+    if resp.status_code != 200:
+        return item["uid"], False, f"HTTP {resp.status_code}"
+    ok, dbg = parse_res(resp.content)
+    return item["uid"], ok, f"OK({dbg})" if ok else f"Rej({dbg})"
 
-    with ThreadPoolExecutor(max_workers=max_workers) as ex:
-        futs = {ex.submit(worker, v): v for v in valid}
+
+async def follow_chunk(target_id, valid_items, endpoint, remaining_needed, max_workers):
+    """Follow for a chunk of logged-in accounts. Returns (success, failed, details)."""
+    if not valid_items or remaining_needed <= 0:
+        return 0, 0, []
+
+    success = 0
+    failed = 0
+    details = []
+    lock = threading.Lock()
+    stop_event = threading.Event()
+
+    def worker(item):
+        return _follow_one(item, target_id, endpoint, stop_event)
+
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(valid_items))) as ex:
+        futs = {ex.submit(worker, v): v for v in valid_items}
         for fut in as_completed(futs):
-            if stop_event.is_set():
-                continue
             try:
                 res = fut.result()
             except Exception as e:
@@ -262,19 +251,82 @@ async def run_follows_for_accounts(target_id, accounts, desired, max_workers, ac
                 if ok:
                     success += 1
                     details.append({"uid": uid, "status": "success", "message": msg})
-                    if success >= desired:
+                    if success >= remaining_needed:
                         stop_event.set()
                 else:
                     failed += 1
                     details.append({"uid": uid, "status": "failed", "message": msg})
 
-    for v in valid:
-        try:
-            v["session"].stop()
-        except Exception:
-            pass
-
     return success, failed, details
+
+
+# ============================================================
+#  MAIN RUNNER — CHUNKED
+# ============================================================
+async def run_follows_for_accounts(target_id, accounts, desired, max_workers, action="follow"):
+    endpoint = "/Follow" if action == "follow" else UNFOLLOW_ENDPOINT
+
+    total_success = 0
+    total_failed = 0
+    all_details = []
+
+    # Safety cap: never try more than MAX_TOTAL_ACCOUNTS per request
+    accounts = accounts[:MAX_TOTAL_ACCOUNTS]
+    max_workers = min(max_workers, MAX_FOLLOW_WORKERS)
+
+    print(f"[START] target={target_id} desired={desired} accounts_to_try={len(accounts)}")
+
+    for chunk_start in range(0, len(accounts), ACCOUNT_CHUNK_SIZE):
+        if total_success >= desired:
+            print(f"[STOP] desired {desired} reached")
+            break
+
+        chunk = accounts[chunk_start:chunk_start + ACCOUNT_CHUNK_SIZE]
+        print(f"[CHUNK] {chunk_start+1}-{chunk_start+len(chunk)} of {len(accounts)}")
+
+        # ---- Step 1: login chunk (with per-login timeout) ----
+        t0 = time.time()
+        sessions = await asyncio.gather(
+            *[login_with_timeout(acc) for acc in chunk],
+            return_exceptions=True,
+        )
+        print(f"[CHUNK] login done in {time.time()-t0:.1f}s")
+
+        valid = []
+        for acc, sess in zip(chunk, sessions):
+            if isinstance(sess, Exception) or sess is None:
+                total_failed += 1
+                all_details.append({
+                    "uid": acc["uid"],
+                    "status": "login_failed",
+                    "message": "login timeout or failed",
+                })
+            else:
+                valid.append({
+                    "uid": acc["uid"],
+                    "jwt": sess.jwt_token,
+                    "base_url": sess.server_url or get_config(acc["region"])["base_url"],
+                    "session": sess,
+                })
+
+        # ---- Step 2: follow for valid sessions ----
+        if valid:
+            remaining = desired - total_success
+            t1 = time.time()
+            cs, cf, cd = await follow_chunk(target_id, valid, endpoint, remaining, max_workers)
+            total_success += cs
+            total_failed += cf
+            all_details.extend(cd)
+            print(f"[CHUNK] follow done in {time.time()-t1:.1f}s → success={cs} failed={cf}")
+
+        # ---- Step 3: cleanup sessions ----
+        for v in valid:
+            try:
+                v["session"].stop()
+            except Exception:
+                pass
+
+    return total_success, total_failed, all_details
 
 
 # ============================================================
@@ -381,7 +433,7 @@ HTML_PAGE = r"""
     if (!targets || targets < 1) { setStatus("Targets 1+ hona chahiye.", "err"); return; }
 
     btn.disabled = true;
-    setStatus('<span class="spinner"></span>Processing...', "");
+    setStatus('<span class="spinner"></span>Processing... (may take 20-50s)', "");
 
     try {
       const url = `/api/${action}?uid=${encodeURIComponent(uid)}&region=${encodeURIComponent(region)}&targets=${targets}`;
@@ -392,7 +444,7 @@ HTML_PAGE = r"""
 
       const ok = data.achieved_successes ?? 0;
       const tried = data.accounts_tried ?? 0;
-      setStatus(`✔ Success: ${ok} / ${tried} accounts`, "ok");
+      setStatus(`✔ Success: ${ok} / ${tried} accounts tried`, "ok");
     } catch (e) {
       setStatus("Network error: " + e.message, "err");
     } finally {
@@ -421,7 +473,7 @@ def main():
 
 def handle_action(action):
     targets_str = request.args.get('targets')
-    threads_str = request.args.get('threads', '20')
+    threads_str = request.args.get('threads', '10')
     region_filter = request.args.get('region')
 
     if not targets_str:
@@ -448,8 +500,6 @@ def handle_action(action):
     if not accounts:
         return jsonify({"error": f"No accounts in {ACCOUNTS_FILE}"}), 404
 
-    max_workers = min(max_workers, len(accounts))
-
     try:
         success, failed, details = run_async(
             run_follows_for_accounts(target_id, accounts, desired, max_workers, action=action)
@@ -463,7 +513,7 @@ def handle_action(action):
         "desired_successes": desired,
         "achieved_successes": success,
         "failed_attempts": failed,
-        "accounts_tried": len(accounts),
+        "accounts_tried": len(details),
         "details": details[:100],
     })
 
