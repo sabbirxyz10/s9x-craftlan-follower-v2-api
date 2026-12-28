@@ -26,14 +26,17 @@ app = Flask(__name__)
 KEY = b"4>!?DMF*4U+:T$.4"
 IV  = b"tru1*eN!tIC.b}j~"
 
-# Follow request protobuf fields:
-#   field 1 = source (your own account_id — who is following)
-#   field 2 = target (target UID — who gets followed)
+# FollowRequest protobuf structure (CORRECTED):
+#   FollowRequest {
+#       source: AccountId   // field 1
+#       target: AccountId   // field 2
+#   }
+#   AccountId {
+#       account_id: int64   // field 1
+#   }
 FOLLOW_SOURCE_FIELD = 1
 FOLLOW_TARGET_FIELD = 2
-
-# Follow response success field (try several candidates)
-FOLLOW_RES_SUCCESS_FIELDS = (1, 2, 3, 4, 5)
+ACCOUNT_ID_FIELD = 1
 
 UNFOLLOW_ENDPOINT = "/Unfollow"
 
@@ -49,7 +52,7 @@ DEFAULT_CONFIG = {"base_url": "https://clientbp.ppmainecoonghj.com"}
 
 ACCOUNTS_FILE = os.path.join(BASE_DIR, "accounts.json")
 
-# ---------- Vercel-safe tuning (JWT-direct = super fast) ----------
+# ---------- Vercel-safe tuning ----------
 HTTP_TIMEOUT = 12
 MAX_FOLLOW_WORKERS = 10
 MAX_TOTAL_ACCOUNTS = 50
@@ -68,21 +71,17 @@ def encrypt_payload(data: bytes) -> bytes:
 
 
 def build_target_req(target_id: int, source_uid: int) -> bytes:
-    """Follow request:
-        field 1 = source account_id (who follows)
-        field 2 = target UID (who gets followed)
-    """
-    fields = {str(FOLLOW_TARGET_FIELD): int(target_id)}
+    """Build FollowRequest with CORRECT nested AccountId messages."""
+    fields = {
+        str(FOLLOW_TARGET_FIELD): {str(ACCOUNT_ID_FIELD): int(target_id)}
+    }
     if source_uid:
-        fields[str(FOLLOW_SOURCE_FIELD)] = int(source_uid)
+        fields[str(FOLLOW_SOURCE_FIELD)] = {str(ACCOUNT_ID_FIELD): int(source_uid)}
     return create_proto(fields)
 
 
 def parse_res(data: bytes):
-    """STRICT parse of follow response.
-       Returns (ok: bool, debug: str).
-       Tries several candidate success fields.
-    """
+    """Strict parse of follow response. Returns (ok, debug)."""
     if not data:
         return False, "empty"
     try:
@@ -92,8 +91,8 @@ def parse_res(data: bytes):
     if not d:
         return False, f"unparseable(len={len(data)})"
 
-    # Try candidate success fields. Convention: value 1 == success, 0 == fail.
-    for field in FOLLOW_RES_SUCCESS_FIELDS:
+    # Try common success fields. Value 1 = success, 0 = fail.
+    for field in (1, 2, 3, 4, 5):
         if field in d:
             v = d[field]
             if isinstance(v, list):
@@ -101,11 +100,8 @@ def parse_res(data: bytes):
             if v == 1:
                 return True, f"field{field}=1"
             if v == 0:
-                # Some servers use 0 = success (result-code style).
-                # We treat 0 as failure here; adjust if your server differs.
                 return False, f"field{field}=0"
 
-    # No candidate field found — return raw field list for debugging
     keys = list(d.keys())
     return False, f"no_success_field(fields={keys}, values={d})"
 
@@ -136,19 +132,19 @@ def load_accounts():
             "region": str(item.get("region", "bd")).strip().lower() or "bd",
             "account_id": str(item.get("account_id", "")).strip(),
             "name": str(item.get("Account_name", "")).strip(),
+            "server_url": str(item.get("server_url", "")).strip(),
         })
     print(f"[INFO] {len(accounts)} accounts loaded (JWT-direct mode)")
     return accounts
 
 
 # ============================================================
-#  FOLLOW (JWT-direct — login skip!)
+#  FOLLOW (JWT-direct)
 # ============================================================
 def _follow_one(acc, target_id, endpoint, stop_event):
     if stop_event.is_set():
         return None
     try:
-        # CRITICAL FIX: include source_uid (account_id) in the request
         source_uid = 0
         if acc.get("account_id"):
             try:
@@ -159,9 +155,12 @@ def _follow_one(acc, target_id, endpoint, stop_event):
         req_bytes = build_target_req(target_id, source_uid)
         encrypted = encrypt_payload(req_bytes)
 
-        region = acc.get("region", "bd").lower()
-        base_url = get_config(region)["base_url"]
+        # Use account's server_url if present, otherwise fall back to region config.
+        base_url = acc.get("server_url") or get_config(acc["region"])["base_url"]
         url = f"{base_url.rstrip('/')}{endpoint}"
+
+        # Debug: log the exact URL and payload length
+        print(f"[FOLLOW] uid={acc['uid']} region={acc['region']} -> {url} (payload={len(encrypted)}B)")
 
         headers = {
             "User-Agent": "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
