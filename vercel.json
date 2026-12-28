@@ -6,6 +6,8 @@
     }
   },
   "rewrites": [
-    { "source": "/(.*)", "destination": "/api/index.py" }
+    { "source": "/api/follow",   "destination": "/api/index.py?action=follow" },
+    { "source": "/api/unfollow", "destination": "/api/index.py?action=unfollow" },
+    { "source": "/(.*)",         "destination": "/api/index.py" }
   ]
 }
