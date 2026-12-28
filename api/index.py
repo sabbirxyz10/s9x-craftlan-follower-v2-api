@@ -47,12 +47,12 @@ DEFAULT_CONFIG = {"base_url": "https://clientbp.ppmainecoonghj.com"}
 
 ACCOUNTS_FILE = os.path.join(BASE_DIR, "accounts.json")
 
-# ---------- Vercel-friendly tuning (10 accounts-এর জন্য perfect) ----------
-MAX_CONCURRENT_LOGINS = 10
+# ---------- Vercel-friendly tuning ----------
+MAX_CONCURRENT_LOGINS = 20
 LOGIN_STAGGER_SEC     = 0.0
 MAX_RETRIES           = 2
 BACKOFF_BASE          = 0.5
-HTTP_TIMEOUT          = 15
+HTTP_TIMEOUT          = 12
 
 
 # ============================================================
@@ -95,17 +95,35 @@ def build_target_req(target_id: int) -> bytes:
     return create_proto({str(FOLLOW_REQ_TARGET_FIELD): int(target_id)})
 
 
-def parse_res(data: bytes) -> bool:
+def parse_res(data: bytes):
+    """STRICT parse. Returns (ok: bool, debug: str). Default False on unparseable."""
+    if not data:
+        return False, "empty"
     try:
         d = decode_protobuf(data, raw_fields=set())
-        val = d.get(FOLLOW_RES_SUCCESS_FIELD)
-        if val is None:
-            return True
-        if isinstance(val, list):
-            val = val[0]
-        return bool(val)
-    except Exception:
-        return True
+    except Exception as e:
+        return False, f"decode_err={e}"
+    if not d:
+        return False, f"unparseable(len={len(data)}, hex={data[:40].hex()})"
+
+    val = d.get(FOLLOW_RES_SUCCESS_FIELD)
+    if val is None:
+        keys = list(d.keys())
+        for k in keys:
+            v = d[k]
+            if isinstance(v, list):
+                v = v[0]
+            if v == 0:
+                return True, f"field{k}=0(fields={keys})"
+        return False, f"no_field1(fields={keys}, values={d})"
+
+    if isinstance(val, list):
+        val = val[0]
+    if val == 1:
+        return True, f"field1=1"
+    if val == 0:
+        return False, f"field1=0"
+    return bool(val), f"field1={val}"
 
 
 def load_accounts():
@@ -182,7 +200,7 @@ async def run_follows_for_accounts(target_id, accounts, desired, max_workers, ac
             details.append({
                 "uid": acc["uid"],
                 "status": "login_failed",
-                "message": "login failed (rate limit or bad credentials)",
+                "message": "login failed",
             })
         else:
             valid.append({
@@ -221,9 +239,9 @@ async def run_follows_for_accounts(target_id, accounts, desired, max_workers, ac
         except Exception as e:
             return item["uid"], False, f"Network: {e}"
         if resp.status_code != 200:
-            return item["uid"], False, f"HTTP {resp.status_code}"
-        ok = parse_res(resp.content)
-        return item["uid"], ok, "Success" if ok else "Rejected"
+            return item["uid"], False, f"HTTP {resp.status_code} body={resp.text[:80]}"
+        ok, dbg = parse_res(resp.content)
+        return item["uid"], ok, f"Success({dbg})" if ok else f"Rejected({dbg})"
 
     with ThreadPoolExecutor(max_workers=max_workers) as ex:
         futs = {ex.submit(worker, v): v for v in valid}
@@ -268,7 +286,7 @@ HTML_PAGE = r"""
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>Neon Follow/Unfollow</title>
+<title>S9X SABBIR</title>
 <style>
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   html, body { margin:0; padding:0; min-height:100%; background:#05060a;
@@ -311,7 +329,7 @@ HTML_PAGE = r"""
 </head>
 <body>
   <div class="card">
-    <div class="title">NEON <span>ACTION</span></div>
+    <div class="title">S9X <span>SABBIR</span></div>
 
     <label for="action">Action</label>
     <select id="action">
@@ -403,7 +421,7 @@ def main():
 
 def handle_action(action):
     targets_str = request.args.get('targets')
-    threads_str = request.args.get('threads', '10')
+    threads_str = request.args.get('threads', '20')
     region_filter = request.args.get('region')
 
     if not targets_str:
