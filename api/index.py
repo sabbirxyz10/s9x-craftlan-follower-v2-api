@@ -16,11 +16,7 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-from DArK_MaJoR import (
-    LoginSession,
-    create_proto,
-    decode_protobuf,
-)
+from DArK_MaJoR import create_proto, decode_protobuf
 
 app = Flask(__name__)
 
@@ -47,38 +43,10 @@ DEFAULT_CONFIG = {"base_url": "https://clientbp.ppmainecoonghj.com"}
 
 ACCOUNTS_FILE = os.path.join(BASE_DIR, "accounts.json")
 
-# ---------- Vercel-safe tuning (60s limit) ----------
-ACCOUNT_CHUNK_SIZE   = 10   # একসাথে ১০টা login+follow
-LOGIN_TIMEOUT        = 15   # প্রতি account login-এ max ১৫s
-FOLLOW_TIMEOUT       = 10   # প্রতি follow request-এ max ১০s
-MAX_TOTAL_ACCOUNTS   = 30   # এক request-এ সর্বোচ্চ ৩০ account try
-MAX_FOLLOW_WORKERS   = 10   # parallel follow thread
-MAX_RETRIES          = 2    # login retry
-BACKOFF_BASE         = 0.5
-
-
-# ============================================================
-#  ASYNC HELPER (Vercel-safe)
-# ============================================================
-def run_async(coro):
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    try:
-        return loop.run_until_complete(coro)
-    finally:
-        try:
-            pending = asyncio.all_tasks(loop)
-            for t in pending:
-                t.cancel()
-            if pending:
-                loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
-        except Exception:
-            pass
-        loop.close()
-        try:
-            asyncio.set_event_loop(None)
-        except Exception:
-            pass
+# ---------- Vercel-safe tuning (JWT-direct = super fast) ----------
+HTTP_TIMEOUT = 12
+MAX_FOLLOW_WORKERS = 10
+MAX_TOTAL_ACCOUNTS = 50
 
 
 # ============================================================
@@ -144,104 +112,83 @@ def load_accounts():
     for item in data:
         if not isinstance(item, dict):
             continue
-        if "uid" not in item or "password" not in item:
+        uid = str(item.get("uid", "")).strip()
+        jwt = str(item.get("jwt_token", "")).strip()
+        if not uid or not jwt:
             continue
         accounts.append({
-            "uid": str(item["uid"]).strip(),
-            "password": str(item["password"]).strip(),
+            "uid": uid,
+            "jwt_token": jwt,
             "region": str(item.get("region", "bd")).strip().lower() or "bd",
+            "account_id": str(item.get("account_id", "")).strip(),
+            "name": str(item.get("Account_name", "")).strip(),
         })
-    print(f"[INFO] {len(accounts)} accounts loaded")
+    print(f"[INFO] {len(accounts)} accounts loaded (JWT-direct mode)")
     return accounts
 
 
 # ============================================================
-#  LOGIN (single account, with retry + timeout)
+#  FOLLOW (JWT-direct — login skip!)
 # ============================================================
-async def _do_login(uid, password, tag):
-    for attempt in range(1, MAX_RETRIES + 1):
-        try:
-            sess = LoginSession(uid=uid, password=password, tag=tag)
-            ok = await sess.login()
-            if ok:
-                return sess
-            if attempt < MAX_RETRIES:
-                await asyncio.sleep(BACKOFF_BASE * (2 ** (attempt - 1)))
-        except Exception as e:
-            print(f"[ERR] {tag} attempt {attempt}: {e}")
-            if attempt < MAX_RETRIES:
-                await asyncio.sleep(BACKOFF_BASE * (2 ** (attempt - 1)))
-    return None
-
-
-async def login_with_timeout(acc):
-    tag = f"{acc['uid']}@{acc['region']}"
-    try:
-        return await asyncio.wait_for(
-            _do_login(acc["uid"], acc["password"], tag),
-            timeout=LOGIN_TIMEOUT,
-        )
-    except asyncio.TimeoutError:
-        print(f"[TIMEOUT] {tag} login exceeded {LOGIN_TIMEOUT}s")
-        return None
-    except Exception as e:
-        print(f"[ERR] {tag}: {e}")
-        return None
-
-
-# ============================================================
-#  FOLLOW (single account)
-# ============================================================
-def _follow_one(item, target_id, endpoint, stop_event):
+def _follow_one(acc, target_id, endpoint, stop_event):
     if stop_event.is_set():
         return None
     try:
         req_bytes = build_target_req(target_id)
         encrypted = encrypt_payload(req_bytes)
-        url = f"{item['base_url'].rstrip('/')}{endpoint}"
+        region = acc.get("region", "bd").lower()
+        base_url = get_config(region)["base_url"]
+        url = f"{base_url.rstrip('/')}{endpoint}"
         headers = {
             "User-Agent": "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
             "Accept": "*/*",
             "Accept-Encoding": "deflate, gzip",
-            "Authorization": f"Bearer {item['jwt']}",
+            "Authorization": f"Bearer {acc['jwt_token']}",
             "X-Ga": "v1 1",
             "Releaseversion": "OB56",
             "Content-Type": "application/x-www-form-urlencoded",
             "X-Unity-Version": "2018.4.12f1",
         }
-        resp = requests.post(url, headers=headers, data=encrypted, timeout=FOLLOW_TIMEOUT)
+        resp = requests.post(url, headers=headers, data=encrypted, timeout=HTTP_TIMEOUT)
     except requests.Timeout:
-        return item["uid"], False, f"Timeout"
+        return acc["uid"], False, "Timeout"
     except Exception as e:
-        return item["uid"], False, f"Network: {e}"
+        return acc["uid"], False, f"Network: {e}"
+
     if resp.status_code != 200:
-        return item["uid"], False, f"HTTP {resp.status_code}"
+        return acc["uid"], False, f"HTTP {resp.status_code} body={resp.text[:60]}"
+
     ok, dbg = parse_res(resp.content)
-    return item["uid"], ok, f"OK({dbg})" if ok else f"Rej({dbg})"
+    return acc["uid"], ok, f"OK({dbg})" if ok else f"Rej({dbg})"
 
 
-async def follow_chunk(target_id, valid_items, endpoint, remaining_needed, max_workers):
-    """Follow for a chunk of logged-in accounts. Returns (success, failed, details)."""
-    if not valid_items or remaining_needed <= 0:
-        return 0, 0, []
+async def run_follows_for_accounts(target_id, accounts, desired, max_workers, action="follow"):
+    endpoint = "/Follow" if action == "follow" else UNFOLLOW_ENDPOINT
 
-    success = 0
-    failed = 0
+    total_success = 0
+    total_failed = 0
     details = []
+
+    accounts = accounts[:MAX_TOTAL_ACCOUNTS]
+    max_workers = min(max_workers, MAX_FOLLOW_WORKERS, len(accounts))
+
+    print(f"[START] target={target_id} desired={desired} accounts={len(accounts)} workers={max_workers}")
+
     lock = threading.Lock()
     stop_event = threading.Event()
 
-    def worker(item):
-        return _follow_one(item, target_id, endpoint, stop_event)
+    def worker(acc):
+        return _follow_one(acc, target_id, endpoint, stop_event)
 
-    with ThreadPoolExecutor(max_workers=min(max_workers, len(valid_items))) as ex:
-        futs = {ex.submit(worker, v): v for v in valid_items}
+    t0 = time.time()
+    with ThreadPoolExecutor(max_workers=max_workers) as ex:
+        futs = {ex.submit(worker, a): a for a in accounts}
         for fut in as_completed(futs):
             try:
                 res = fut.result()
             except Exception as e:
                 with lock:
-                    failed += 1
+                    total_failed += 1
                     details.append({"status": "failed", "message": str(e)})
                 continue
             if res is None:
@@ -249,84 +196,16 @@ async def follow_chunk(target_id, valid_items, endpoint, remaining_needed, max_w
             uid, ok, msg = res
             with lock:
                 if ok:
-                    success += 1
+                    total_success += 1
                     details.append({"uid": uid, "status": "success", "message": msg})
-                    if success >= remaining_needed:
+                    if total_success >= desired:
                         stop_event.set()
                 else:
-                    failed += 1
+                    total_failed += 1
                     details.append({"uid": uid, "status": "failed", "message": msg})
 
-    return success, failed, details
-
-
-# ============================================================
-#  MAIN RUNNER — CHUNKED
-# ============================================================
-async def run_follows_for_accounts(target_id, accounts, desired, max_workers, action="follow"):
-    endpoint = "/Follow" if action == "follow" else UNFOLLOW_ENDPOINT
-
-    total_success = 0
-    total_failed = 0
-    all_details = []
-
-    # Safety cap: never try more than MAX_TOTAL_ACCOUNTS per request
-    accounts = accounts[:MAX_TOTAL_ACCOUNTS]
-    max_workers = min(max_workers, MAX_FOLLOW_WORKERS)
-
-    print(f"[START] target={target_id} desired={desired} accounts_to_try={len(accounts)}")
-
-    for chunk_start in range(0, len(accounts), ACCOUNT_CHUNK_SIZE):
-        if total_success >= desired:
-            print(f"[STOP] desired {desired} reached")
-            break
-
-        chunk = accounts[chunk_start:chunk_start + ACCOUNT_CHUNK_SIZE]
-        print(f"[CHUNK] {chunk_start+1}-{chunk_start+len(chunk)} of {len(accounts)}")
-
-        # ---- Step 1: login chunk (with per-login timeout) ----
-        t0 = time.time()
-        sessions = await asyncio.gather(
-            *[login_with_timeout(acc) for acc in chunk],
-            return_exceptions=True,
-        )
-        print(f"[CHUNK] login done in {time.time()-t0:.1f}s")
-
-        valid = []
-        for acc, sess in zip(chunk, sessions):
-            if isinstance(sess, Exception) or sess is None:
-                total_failed += 1
-                all_details.append({
-                    "uid": acc["uid"],
-                    "status": "login_failed",
-                    "message": "login timeout or failed",
-                })
-            else:
-                valid.append({
-                    "uid": acc["uid"],
-                    "jwt": sess.jwt_token,
-                    "base_url": sess.server_url or get_config(acc["region"])["base_url"],
-                    "session": sess,
-                })
-
-        # ---- Step 2: follow for valid sessions ----
-        if valid:
-            remaining = desired - total_success
-            t1 = time.time()
-            cs, cf, cd = await follow_chunk(target_id, valid, endpoint, remaining, max_workers)
-            total_success += cs
-            total_failed += cf
-            all_details.extend(cd)
-            print(f"[CHUNK] follow done in {time.time()-t1:.1f}s → success={cs} failed={cf}")
-
-        # ---- Step 3: cleanup sessions ----
-        for v in valid:
-            try:
-                v["session"].stop()
-            except Exception:
-                pass
-
-    return total_success, total_failed, all_details
+    print(f"[DONE] {total_success}/{desired} in {time.time()-t0:.1f}s (failed={total_failed})")
+    return total_success, total_failed, details
 
 
 # ============================================================
@@ -433,7 +312,7 @@ HTML_PAGE = r"""
     if (!targets || targets < 1) { setStatus("Targets 1+ hona chahiye.", "err"); return; }
 
     btn.disabled = true;
-    setStatus('<span class="spinner"></span>Processing... (may take 20-50s)', "");
+    setStatus('<span class="spinner"></span>Processing...', "");
 
     try {
       const url = `/api/${action}?uid=${encodeURIComponent(uid)}&region=${encodeURIComponent(region)}&targets=${targets}`;
@@ -498,12 +377,15 @@ def handle_action(action):
             accounts = filtered
 
     if not accounts:
-        return jsonify({"error": f"No accounts in {ACCOUNTS_FILE}"}), 404
+        return jsonify({"error": f"No JWT accounts in {ACCOUNTS_FILE}"}), 404
 
-    try:
-        success, failed, details = run_async(
+    def _run():
+        return asyncio.run(
             run_follows_for_accounts(target_id, accounts, desired, max_workers, action=action)
         )
+
+    try:
+        success, failed, details = _run()
     except Exception as e:
         return jsonify({"error": f"Internal error: {e}"}), 500
 
@@ -513,7 +395,7 @@ def handle_action(action):
         "desired_successes": desired,
         "achieved_successes": success,
         "failed_attempts": failed,
-        "accounts_tried": len(details),
+        "accounts_tried": len(accounts),
         "details": details[:100],
     })
 
